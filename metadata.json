@@ -1,0 +1,6 @@
+{
+  "name": "Equi4 Viewfinder",
+  "description": "3:1正距円筒図法パノラマをWorld Labs Viewfinder向けの歪みのない4枚の4:3透視投影画像へ変換・一括保存する光学変換ツール",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
