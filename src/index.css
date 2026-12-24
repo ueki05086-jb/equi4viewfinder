@@ -83,6 +83,37 @@ input[type="range"].optical-slider:hover::-moz-range-thumb {
   transform: scale(1.12);
 }
 
+/* One-shot confirmation pulse when 4 outputs regenerate after upload */
+@keyframes regenerated-glow {
+  0% {
+    box-shadow: 0 0 0 2px rgba(229, 169, 60, 0.85);
+    opacity: 0.82;
+  }
+  100% {
+    box-shadow: 0 0 0 0px rgba(229, 169, 60, 0);
+    opacity: 1;
+  }
+}
+
+.animate-regenerated {
+  animation: regenerated-glow 900ms cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+@keyframes toast-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-toast-enter {
+  animation: toast-enter 200ms cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
 /* Subtle custom scrollbars for darkroom workspace */
 ::-webkit-scrollbar {
   width: 8px;
