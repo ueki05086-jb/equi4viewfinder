@@ -264,32 +264,38 @@ export function buildAtlasTaskPayload(
   const frames = shots.map((shot, idx) => {
     const ref = refs[idx] ?? { filename: shot.filename, assetId: `<ASSET_ID_${shot.index}>` };
     const pose = poses[idx];
+    const mimeType = ref.mimeType || 'image/webp';
 
     const imageAsset = ref.assetId
       ? { assetId: ref.assetId }
       : ref.inlineBase64
-        ? { inlineData: { data: ref.inlineBase64, mimeType: ref.mimeType || 'image/webp' } }
+        ? {
+            base64: ref.inlineBase64.startsWith('data:')
+              ? ref.inlineBase64
+              : `data:${mimeType};base64,${ref.inlineBase64}`,
+          }
         : { assetId: `<UPLOAD_AND_SET_ASSET_ID_${shot.index}>` };
 
     if (!config.includeExplicitPose) {
       return { imageAsset };
     }
 
+    // Official World Labs Atlas v2 camera schema (verified against worldlabsai/atlas-camera-studio)
     return {
       imageAsset,
       camera: {
-        coordinateSystem: 'rub',
-        pose: {
-          position: pose.position,
-          orientation: pose.quaternion,
-        },
         intrinsics: {
+          width: pose.intrinsics.width,
+          height: pose.intrinsics.height,
           fx: pose.intrinsics.fx,
           fy: pose.intrinsics.fy,
           cx: pose.intrinsics.cx,
           cy: pose.intrinsics.cy,
-          width: pose.intrinsics.width,
-          height: pose.intrinsics.height,
+        },
+        extrinsics: {
+          position: [pose.position.x, pose.position.y, pose.position.z],
+          quaternion: [pose.quaternion.x, pose.quaternion.y, pose.quaternion.z, pose.quaternion.w],
+          coordinateSystem: 'rub',
         },
       },
     };
@@ -298,23 +304,27 @@ export function buildAtlasTaskPayload(
   return {
     frames,
     canonicalizeToFirstFrame: config.canonicalizeToFirstFrame,
+    targetResolution: [options.width, options.height],
   };
 }
 
 /**
  * Generates a standalone Node.js 20+ CLI uploader script (`upload_to_atlas.mjs`) that
- * reads the exported images + `cameras.json` in the same folder, runs the real Atlas v2
- * Assets API signed-URL upload lifecycle, submits the task with explicit camera poses,
- * and polls the resulting operation. Zero extra npm dependencies required.
+ * reads the exported images + `cameras.json` in the same folder, submits via either
+ * Assets API (`POST /assets` with `{ asset: { ... } }` wrapper) or official inline
+ * data-URI base64 (`imageAsset.base64`), attaches exact RUB camera intrinsics/extrinsics
+ * when enabled, and polls `GET /operations/{id}`. Zero extra npm dependencies required.
  */
 export function generateAtlasNodeScript(config: {
   baseUrl: string;
   taskPath: string;
+  uploadMode?: 'assets' | 'inline';
   includeExplicitPose: boolean;
   canonicalizeToFirstFrame: boolean;
 }): string {
   const cleanBase = config.baseUrl.replace(/\/+$/, '');
   const cleanTask = config.taskPath.startsWith('/') ? config.taskPath : `/${config.taskPath}`;
+  const defaultUploadMode = config.uploadMode ?? 'assets';
 
   return `#!/usr/bin/env node
 /**
@@ -326,19 +336,31 @@ export function generateAtlasNodeScript(config: {
  * Optional env vars:
  *   WLT_API_BASE_URL="${cleanBase}"
  *   WLT_TASK_PATH="${cleanTask}"
+ *   WLT_UPLOAD_MODE="${defaultUploadMode}"   ("assets" or "inline")
+ *   WLT_INCLUDE_POSE="${config.includeExplicitPose ? 'true' : 'false'}"
+ *   WLT_RUN_SPLATS="draft" | "refine"  (optional Stage 2: submit exact cameras.json poses + Stage 1 depth to /tasks:posedImages2Splats)
  *
  * Requirements:
  *   Node.js 20+ (no npm install required)
  *   API Key Scopes: assets.create, assets.read, tasks.create, operations.read
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const BASE_URL = (process.env.WLT_API_BASE_URL || '${cleanBase}').replace(/\\/+$/, '');
 const TASK_PATH = process.env.WLT_TASK_PATH || '${cleanTask}';
+const UPLOAD_MODE = (process.env.WLT_UPLOAD_MODE || '${defaultUploadMode}').toLowerCase();
 const API_KEY = process.env.WLT_API_KEY;
-const INCLUDE_POSE = ${config.includeExplicitPose ? 'true' : 'false'};
+const RUN_SPLATS = (process.env.WLT_RUN_SPLATS || '').toLowerCase(); // "" | "draft" | "refine"
+const IS_IMAGES_2_POSED = /images2posedrgbd/i.test(TASK_PATH);
+const INCLUDE_POSE = IS_IMAGES_2_POSED
+  ? false
+  : process.env.WLT_INCLUDE_POSE !== undefined
+    ? process.env.WLT_INCLUDE_POSE === 'true'
+    : ${config.includeExplicitPose ? 'true' : 'false'};
 const CANONICALIZE = ${config.canonicalizeToFirstFrame ? 'true' : 'false'};
+const ASSET_CACHE_FILE = 'uploaded_assets.json';
 
 if (!API_KEY) {
   console.error('Error: WLT_API_KEY environment variable is required.');
@@ -352,13 +374,40 @@ const MIME_BY_EXT = {
   '.png': 'image/png',
 };
 
-async function apiJson(method, endpoint, body) {
+function buildExactCamera(cam) {
+  return {
+    intrinsics: {
+      width: cam.intrinsics.width,
+      height: cam.intrinsics.height,
+      fx: cam.intrinsics.fx,
+      fy: cam.intrinsics.fy,
+      cx: cam.intrinsics.cx,
+      cy: cam.intrinsics.cy,
+    },
+    extrinsics: {
+      position: [cam.position.x, cam.position.y, cam.position.z],
+      quaternion: [cam.quaternion.x, cam.quaternion.y, cam.quaternion.z, cam.quaternion.w],
+      coordinateSystem: 'rub',
+    },
+  };
+}
+
+async function readJsonIfExists(filepath, fallback) {
+  try {
+    return JSON.parse(await fs.readFile(filepath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+async function apiJson(method, endpoint, body, extraHeaders = {}) {
   const url = endpoint.startsWith('http') ? endpoint : \`\${BASE_URL}\${endpoint}\`;
   const res = await fetch(url, {
     method,
     headers: {
       'WLT-Api-Key': API_KEY,
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...extraHeaders,
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
@@ -366,7 +415,7 @@ async function apiJson(method, endpoint, body) {
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch {}
   if (!res.ok) {
-    throw new Error(\`\${method} \${endpoint} failed (\${res.status}): \${text.slice(0, 400)}\`);
+    throw new Error(\`\${method} \${endpoint} failed (\${res.status}): \${text.slice(0, 600)}\`);
   }
   return json;
 }
@@ -376,27 +425,33 @@ async function uploadImageAsset(filepath, displayName) {
   const mimeType = MIME_BY_EXT[ext] || 'image/webp';
   const data = await fs.readFile(filepath);
 
-  // 1. Create asset metadata record
+  // 1. Create asset metadata record (Atlas v2 wraps metadata under "asset")
   const created = await apiJson('POST', '/assets', {
-    displayName,
-    kind: 'IMAGE',
-    mimeType,
+    asset: {
+      displayName,
+      mimeType,
+    },
   });
-  const assetId = created.assetId || created.id || created.name?.split('/').pop();
+  const assetId =
+    created?.assetId ||
+    created?.asset?.assetId ||
+    created?.asset?.id ||
+    created?.id ||
+    created?.name?.split('/').pop();
   if (!assetId) throw new Error(\`Could not read assetId from /assets response: \${JSON.stringify(created)}\`);
 
   // 2. Request signed upload URL
   const uploadInfo = await apiJson('POST', \`/assets/\${assetId}:createUploadUrl\`, {
     contentType: mimeType,
-    sizeBytes: data.byteLength,
+    contentLength: data.byteLength,
   });
-  const uploadUrl = uploadInfo.uploadUrl || uploadInfo.url;
-  const uploadHeaders = uploadInfo.headers || { 'Content-Type': mimeType };
-  if (!uploadUrl) throw new Error(\`Could not read uploadUrl for \${assetId}\`);
+  const uploadUrl = uploadInfo?.uploadUrl || uploadInfo?.url;
+  const uploadHeaders = uploadInfo?.headers || { 'Content-Type': mimeType };
+  if (!uploadUrl) throw new Error(\`Could not read uploadUrl for \${assetId}: \${JSON.stringify(uploadInfo)}\`);
 
-  // 3. PUT binary directly to signed URL
+  // 3. PUT binary directly to signed URL (do NOT send WLT-Api-Key here)
   const putRes = await fetch(uploadUrl, {
-    method: uploadInfo.method || 'PUT',
+    method: uploadInfo?.method || 'PUT',
     headers: uploadHeaders,
     body: data,
   });
@@ -409,59 +464,139 @@ async function uploadImageAsset(filepath, displayName) {
   return assetId;
 }
 
+async function loadImageDataUri(filepath) {
+  const ext = path.extname(filepath).toLowerCase();
+  const mimeType = MIME_BY_EXT[ext] || 'image/webp';
+  const data = await fs.readFile(filepath);
+  return \`data:\${mimeType};base64,\${data.toString('base64')}\`;
+}
+
+async function pollOperation(taskRes, outFile) {
+  const opId =
+    taskRes?.id ||
+    taskRes?.operationId ||
+    taskRes?.operation?.id ||
+    taskRes?.operation?.operationId ||
+    taskRes?.name?.split('/').pop();
+  if (!opId || taskRes?.done === true) return taskRes;
+
+  console.log(\`Polling operation: \${opId} (Ctrl+C to stop waiting)...\`);
+  for (let attempt = 0; attempt < 240; attempt++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    const op = await apiJson('GET', \`/operations/\${encodeURIComponent(opId)}\`);
+    console.log(\`  [\${attempt + 1}] done=\${op?.done ?? false} error=\${op?.error?.message || 'none'}\`);
+    if (op?.done) {
+      await fs.writeFile(outFile, JSON.stringify(op, null, 2));
+      console.log(\`Operation finished! Saved to \${outFile}\`);
+      if (op?.error) {
+        throw new Error(\`Operation \${opId} failed: \${JSON.stringify(op.error)}\`);
+      }
+      return op;
+    }
+  }
+  throw new Error(\`Timed out waiting for operation \${opId}\`);
+}
+
 async function main() {
   const manifestRaw = await fs.readFile('cameras.json', 'utf8');
   const manifest = JSON.parse(manifestRaw);
-  console.log(\`Loaded cameras.json (\${manifest.cameras.length} shots, system=\${manifest.coordinateConvention.system})\`);
+  if (IS_IMAGES_2_POSED) {
+    console.log('Note: images2PosedRGBD estimates cameras internally, so frames[].camera is omitted for Stage 1.');
+  }
+  console.log(\`Loaded cameras.json (\${manifest.cameras.length} shots, mode=\${UPLOAD_MODE}, includePose=\${INCLUDE_POSE}, system=\${manifest.coordinateConvention.system})\`);
 
+  const cache = UPLOAD_MODE === 'assets' ? await readJsonIfExists(ASSET_CACHE_FILE, {}) : {};
   const frames = [];
   for (let i = 0; i < manifest.cameras.length; i++) {
     const cam = manifest.cameras[i];
-    console.log(\`[\${i + 1}/\${manifest.cameras.length}] Uploading \${cam.filename}...\`);
-    const assetId = await uploadImageAsset(cam.filename, cam.filename);
-    const frame = { imageAsset: { assetId } };
+    let imageAsset;
+    if (UPLOAD_MODE === 'inline') {
+      console.log(\`[\${i + 1}/\${manifest.cameras.length}] Encoding \${cam.filename} as data URI...\`);
+      imageAsset = { base64: await loadImageDataUri(cam.filename) };
+    } else if (cache[cam.filename]) {
+      console.log(\`[\${i + 1}/\${manifest.cameras.length}] Reusing cached asset for \${cam.filename}: \${cache[cam.filename]}\`);
+      imageAsset = { assetId: cache[cam.filename] };
+    } else {
+      console.log(\`[\${i + 1}/\${manifest.cameras.length}] Uploading \${cam.filename}...\`);
+      const assetId = await uploadImageAsset(cam.filename, cam.filename);
+      cache[cam.filename] = assetId;
+      await fs.writeFile(ASSET_CACHE_FILE, JSON.stringify(cache, null, 2));
+      imageAsset = { assetId };
+    }
+
+    const frame = { imageAsset };
     if (INCLUDE_POSE) {
-      frame.camera = {
-        coordinateSystem: 'rub',
-        pose: {
-          position: cam.position,
-          orientation: cam.quaternion,
-        },
-        intrinsics: {
-          fx: cam.intrinsics.fx,
-          fy: cam.intrinsics.fy,
-          cx: cam.intrinsics.cx,
-          cy: cam.intrinsics.cy,
-          width: cam.intrinsics.width,
-          height: cam.intrinsics.height,
-        },
-      };
+      frame.camera = buildExactCamera(cam);
     }
     frames.push(frame);
   }
 
-  console.log(\`Submitting task to \${BASE_URL}\${TASK_PATH}...\`);
-  const taskRes = await apiJson('POST', TASK_PATH, {
-    frames,
-    canonicalizeToFirstFrame: CANONICALIZE,
-  });
-  await fs.writeFile('atlas_task_response.json', JSON.stringify(taskRes, null, 2));
-  console.log('Task submitted! Saved response to atlas_task_response.json');
-  console.log(JSON.stringify(taskRes, null, 2));
+  // If Stage 2 payload already exists from a previous run, reuse it immediately (avoids re-running / re-billing Stage 1)
+  if (IS_IMAGES_2_POSED && (RUN_SPLATS === 'draft' || RUN_SPLATS === 'refine')) {
+    const cachedSplat = await readJsonIfExists('posed_frames_exact_camera.json', null);
+    if (cachedSplat?.posedFrames?.length > 0) {
+      const splatPayload = { ...cachedSplat, refine: RUN_SPLATS === 'refine' };
+      console.log(\`Reusing cached posed_frames_exact_camera.json (\${splatPayload.posedFrames.length} frames) — skipping Stage 1!\`);
+      console.log(\`Submitting Stage 2 POST /tasks:posedImages2Splats (refine=\${splatPayload.refine})...\`);
+      const splatTask = await apiJson('POST', '/tasks:posedImages2Splats', splatPayload, {
+        'Idempotency-Key': \`equi4-splat-\${crypto.randomUUID()}\`,
+      });
+      await fs.writeFile('atlas_splat_task_response.json', JSON.stringify(splatTask, null, 2));
+      await pollOperation(splatTask, 'atlas_splat_result.json');
+      return;
+    }
+  }
 
-  // Optional operation polling if an operationId / name was returned
-  const opId = taskRes?.operationId || taskRes?.operation?.operationId || taskRes?.name?.split('/').pop();
-  if (opId && taskRes?.done !== true) {
-    console.log(\`Polling operation: \${opId} (Ctrl+C to stop waiting)...\`);
-    for (let attempt = 0; attempt < 60; attempt++) {
-      await new Promise((r) => setTimeout(r, 5000));
-      const op = await apiJson('GET', \`/operations/\${opId}\`);
-      console.log(\`  [\${attempt + 1}] done=\${op?.done ?? false} state=\${op?.state || op?.status || 'running'}\`);
-      if (op?.done) {
-        await fs.writeFile('atlas_operation_result.json', JSON.stringify(op, null, 2));
-        console.log('Operation finished! Saved to atlas_operation_result.json');
-        break;
-      }
+  let stage1Op = IS_IMAGES_2_POSED ? await readJsonIfExists('atlas_operation_result.json', null) : null;
+  if (stage1Op?.response?.frames?.length > 0) {
+    console.log(\`Reusing cached atlas_operation_result.json (\${stage1Op.response.frames.length} frames) — skipping Stage 1!\`);
+  } else {
+    const firstCam = manifest.cameras[0];
+    const body = {
+      frames,
+      canonicalizeToFirstFrame: CANONICALIZE,
+      ...(firstCam ? { targetResolution: [firstCam.intrinsics.width, firstCam.intrinsics.height] } : {}),
+    };
+
+    console.log(\`Submitting Stage 1 task to \${BASE_URL}\${TASK_PATH}...\`);
+    const taskRes = await apiJson('POST', TASK_PATH, body, {
+      'Idempotency-Key': \`equi4-\${crypto.randomUUID()}\`,
+    });
+    await fs.writeFile('atlas_task_response.json', JSON.stringify(taskRes, null, 2));
+    console.log('Task submitted! Saved response to atlas_task_response.json');
+    console.log(JSON.stringify(taskRes, null, 2));
+
+    stage1Op = await pollOperation(taskRes, 'atlas_operation_result.json');
+  }
+  const stage1Frames = stage1Op?.response?.frames || [];
+
+  // Stage 2 preparation: merge Stage 1 returned depth maps with EXACT cameras.json RUB poses!
+  if (IS_IMAGES_2_POSED && stage1Frames.length > 0) {
+    const posedFrames = stage1Frames.map((rf, idx) => {
+      const cam = manifest.cameras[idx];
+      return {
+        imageAsset: rf.imageAsset || frames[idx]?.imageAsset,
+        ...(rf.depth ? { depth: rf.depth } : {}),
+        camera: cam ? buildExactCamera(cam) : rf.camera,
+      };
+    });
+    const splatPayload = {
+      posedFrames,
+      refine: RUN_SPLATS === 'refine',
+    };
+    await fs.writeFile('posed_frames_exact_camera.json', JSON.stringify(splatPayload, null, 2));
+    console.log('Saved exact-pose Stage 2 payload to posed_frames_exact_camera.json');
+
+    if (RUN_SPLATS === 'draft' || RUN_SPLATS === 'refine') {
+      console.log(\`Submitting Stage 2 POST /tasks:posedImages2Splats (refine=\${splatPayload.refine})...\`);
+      const splatTask = await apiJson('POST', '/tasks:posedImages2Splats', splatPayload, {
+        'Idempotency-Key': \`equi4-splat-\${crypto.randomUUID()}\`,
+      });
+      await fs.writeFile('atlas_splat_task_response.json', JSON.stringify(splatTask, null, 2));
+      await pollOperation(splatTask, 'atlas_splat_result.json');
+    } else {
+      console.log('To reconstruct 3D Gaussian Splats using the EXACT cameras.json poses, run again with:');
+      console.log('  WLT_API_KEY=... WLT_RUN_SPLATS=draft node upload_to_atlas.mjs');
     }
   }
 }
@@ -513,13 +648,14 @@ export async function submitToAtlasApi(params: {
     throw new Error('WLT-Api-Key が入力されていません。');
   }
 
-  const apiJson = async (method: string, endpoint: string, body?: unknown) => {
+  const apiJson = async (method: string, endpoint: string, body?: unknown, extraHeaders?: Record<string, string>) => {
     const url = endpoint.startsWith('http') ? endpoint : `${baseUrl}${endpoint}`;
     const res = await fetch(url, {
       method,
       headers: {
         'WLT-Api-Key': config.apiKey.trim(),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(extraHeaders ?? {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
@@ -531,7 +667,7 @@ export async function submitToAtlasApi(params: {
       parsed = null;
     }
     if (!res.ok) {
-      throw new Error(`${method} ${endpoint} → HTTP ${res.status}: ${text.slice(0, 260)}`);
+      throw new Error(`${method} ${endpoint} → HTTP ${res.status}: ${text.slice(0, 320)}`);
     }
     return parsed;
   };
@@ -547,12 +683,16 @@ export async function submitToAtlasApi(params: {
         log('info', `[${i + 1}/${shots.length}] Asset登録中: ${shot.filename}`);
 
         const created = await apiJson('POST', '/assets', {
-          displayName: shot.filename,
-          kind: 'IMAGE',
-          mimeType,
+          asset: {
+            displayName: shot.filename,
+            mimeType,
+          },
         });
+        const assetObj = created?.asset as Record<string, unknown> | undefined;
         const assetId =
           (created?.assetId as string | undefined) ||
+          (assetObj?.assetId as string | undefined) ||
+          (assetObj?.id as string | undefined) ||
           (created?.id as string | undefined) ||
           (typeof created?.name === 'string' ? created.name.split('/').pop() : undefined);
         if (!assetId) {
@@ -561,7 +701,7 @@ export async function submitToAtlasApi(params: {
 
         const uploadInfo = await apiJson('POST', `/assets/${assetId}:createUploadUrl`, {
           contentType: mimeType,
-          sizeBytes: blob.size,
+          contentLength: blob.size,
         });
         const uploadUrl = (uploadInfo?.uploadUrl || uploadInfo?.url) as string | undefined;
         if (!uploadUrl) {
@@ -582,7 +722,7 @@ export async function submitToAtlasApi(params: {
         log('success', `[${i + 1}/${shots.length}] アップロード完了 (assetId: ${assetId})`);
       }
     } else {
-      log('info', `${shots.length}枚の画像をインラインBase64へ変換中...`);
+      log('info', `${shots.length}枚の画像をインラインBase64 (data URI) へ変換中...`);
       for (let i = 0; i < shots.length; i++) {
         const shot = shots[i];
         const blob = blobs[i];
@@ -592,15 +732,28 @@ export async function submitToAtlasApi(params: {
       log('success', 'Base64変換完了');
     }
 
+    const isImages2Posed = /images2posedrgbd/i.test(taskPath);
+    if (isImages2Posed && config.includeExplicitPose) {
+      log('info', 'images2PosedRGBDはカメラを自動推定するため frames[].camera を除外して送信します');
+    }
+
     const payload = buildAtlasTaskPayload(shots, manifestOptions, refs, {
-      includeExplicitPose: config.includeExplicitPose,
+      includeExplicitPose: isImages2Posed ? false : config.includeExplicitPose,
       canonicalizeToFirstFrame: config.canonicalizeToFirstFrame,
     });
 
     log('info', `タスク送信中: POST ${taskPath}`);
-    const response = await apiJson('POST', taskPath, payload);
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? `equi4-${crypto.randomUUID()}`
+        : `equi4-${Date.now()}`;
+    const response = await apiJson('POST', taskPath, payload, {
+      'Idempotency-Key': idempotencyKey,
+    });
     const opId =
+      (response?.id as string | undefined) ||
       (response?.operationId as string | undefined) ||
+      ((response?.operation as Record<string, unknown> | undefined)?.id as string | undefined) ||
       ((response?.operation as Record<string, unknown> | undefined)?.operationId as string | undefined) ||
       (typeof response?.name === 'string' ? response.name.split('/').pop() : undefined);
 

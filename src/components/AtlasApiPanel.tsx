@@ -64,6 +64,7 @@ export function AtlasApiPanel({
       return generateAtlasNodeScript({
         baseUrl: config.baseUrl,
         taskPath: config.taskPath,
+        uploadMode: config.uploadMode,
         includeExplicitPose: config.includeExplicitPose,
         canonicalizeToFirstFrame: config.canonicalizeToFirstFrame,
       });
@@ -74,9 +75,10 @@ export function AtlasApiPanel({
       inlineBase64: config.uploadMode === 'inline' ? '<BASE64_IMAGE_DATA>' : undefined,
       mimeType: manifestOptions.exportFormat === 'png' ? 'image/png' : manifestOptions.exportFormat === 'jpeg' ? 'image/jpeg' : 'image/webp',
     }));
+    const isImages2Posed = /images2posedrgbd/i.test(config.taskPath);
     return JSON.stringify(
       buildAtlasTaskPayload(shots, manifestOptions, stubRefs, {
-        includeExplicitPose: config.includeExplicitPose,
+        includeExplicitPose: isImages2Posed ? false : config.includeExplicitPose,
         canonicalizeToFirstFrame: config.canonicalizeToFirstFrame,
       }),
       null,
@@ -129,8 +131,8 @@ export function AtlasApiPanel({
       <div className="flex items-start gap-2.5 px-4 py-2.5 border-b border-white/[0.06] bg-[#E5A93C]/[0.06] text-[11px] leading-relaxed text-[#EED091]">
         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#E5A93C]" />
         <span>
-          World Labsの公開Developer API v2（<code className="font-mono text-[#FFE4A8]">api.atlas-beta.worldlabs.ai/api/v2</code>）は
-          <strong> Assetsアップロード → <code className="font-mono">POST /tasks:images2PosedRGBD</code></strong> などのタスク型構成です。ブラウザ版Viewfinderの新規GUIセッションを直接生成する公開APIは確認できていないため、ここでは<strong>①APIタスクへ直接送信（カスタムパス変更可）</strong>、<strong>②ローカルNode.js実行スクリプト（CORS回避）</strong>、<strong>③配置JSON書き出し</strong>の3通りを用意しています。
+          Atlas API v2の実仕様では、<strong>Stage 1（<code className="font-mono">POST /tasks:images2PosedRGBD</code>）は <code className="font-mono">frames[].camera</code> を受け付けず深度とカメラを推定</strong>します。
+          生成される <code className="font-mono">upload_to_atlas.mjs</code> は、Stage 1で深度だけ取得した後、返却された <code className="font-mono">depth</code> に <strong><code className="font-mono">cameras.json</code> の正確な位置・姿勢（RUB）を合成した <code className="font-mono">posed_frames_exact_camera.json</code></strong> を自動作成し、<code className="font-mono">WLT_RUN_SPLATS=draft</code> で Stage 2（<code className="font-mono">POST /tasks:posedImages2Splats</code>）へそのまま送信できます。
         </span>
       </div>
 

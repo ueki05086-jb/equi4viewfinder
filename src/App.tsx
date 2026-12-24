@@ -126,7 +126,7 @@ export default function App() {
     apiKey: '',
     taskPath: '/tasks:images2PosedRGBD',
     uploadMode: 'assets',
-    includeExplicitPose: true,
+    includeExplicitPose: false,
     canonicalizeToFirstFrame: false,
     syntheticRadiusM: 0,
     cameraHeightM: 1.5,
@@ -570,6 +570,7 @@ export default function App() {
           generateAtlasNodeScript({
             baseUrl: atlasConfig.baseUrl,
             taskPath: atlasConfig.taskPath,
+            uploadMode: atlasConfig.uploadMode,
             includeExplicitPose: atlasConfig.includeExplicitPose,
             canonicalizeToFirstFrame: atlasConfig.canonicalizeToFirstFrame,
           }),
@@ -601,6 +602,7 @@ export default function App() {
     atlasConfig.canonicalizeToFirstFrame,
     atlasConfig.includeExplicitPose,
     atlasConfig.taskPath,
+    atlasConfig.uploadMode,
     cylindricalVfovDeg,
     exportFormat,
     hfovDeg,
@@ -628,6 +630,7 @@ export default function App() {
     const script = generateAtlasNodeScript({
       baseUrl: atlasConfig.baseUrl,
       taskPath: atlasConfig.taskPath,
+      uploadMode: atlasConfig.uploadMode,
       includeExplicitPose: atlasConfig.includeExplicitPose,
       canonicalizeToFirstFrame: atlasConfig.canonicalizeToFirstFrame,
     });
@@ -638,6 +641,7 @@ export default function App() {
     atlasConfig.canonicalizeToFirstFrame,
     atlasConfig.includeExplicitPose,
     atlasConfig.taskPath,
+    atlasConfig.uploadMode,
   ]);
 
   const handleSubmitAtlasDirect = useCallback(async () => {
