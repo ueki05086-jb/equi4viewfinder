@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AtlasApiPanel } from './components/AtlasApiPanel';
 import { LightboxModal } from './components/LightboxModal';
 import { PanoramaSourceStrip } from './components/PanoramaSourceStrip';
 import { ViewCard } from './components/ViewCard';
@@ -44,6 +45,15 @@ import {
   TIER_LABELS,
   TierId,
 } from './types/panorama';
+import {
+  AtlasApiConfig,
+  AtlasLogEntry,
+  AtlasManifestOptions,
+  buildAtlasManifest,
+  DEFAULT_ATLAS_BASE_URL,
+  generateAtlasNodeScript,
+  submitToAtlasApi,
+} from './utils/atlasApi';
 import {
   computePlanMetrics,
   detectSuggestedInputMode,
@@ -110,6 +120,22 @@ export default function App() {
   const [exportSuccessFlash, setExportSuccessFlash] = useState<boolean>(false);
   const [expandedShot, setExpandedShot] = useState<CameraShot | null>(null);
 
+  // Atlas API & explicit camera pose export state (kept strictly in memory)
+  const [atlasConfig, setAtlasConfig] = useState<AtlasApiConfig>({
+    baseUrl: DEFAULT_ATLAS_BASE_URL,
+    apiKey: '',
+    taskPath: '/tasks:images2PosedRGBD',
+    uploadMode: 'assets',
+    includeExplicitPose: true,
+    canonicalizeToFirstFrame: false,
+    syntheticRadiusM: 0,
+    cameraHeightM: 1.5,
+  });
+  const [includeApiFilesInZip, setIncludeApiFilesInZip] = useState<boolean>(true);
+  const [isSubmittingAtlas, setIsSubmittingAtlas] = useState<boolean>(false);
+  const [atlasLogs, setAtlasLogs] = useState<AtlasLogEntry[]>([]);
+  const [atlasLastResponseJson, setAtlasLastResponseJson] = useState<string | null>(null);
+
   // Refs
   const engineRef = useRef<ProjectionEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -153,6 +179,33 @@ export default function App() {
   const includedShots = useMemo(
     () => shots.filter((s) => !excludedIds.has(s.id)),
     [excludedIds, shots],
+  );
+
+  const manifestOptions = useMemo<AtlasManifestOptions>(
+    () => ({
+      sourceName: sourceMeta?.name ?? 'panorama',
+      inputMode,
+      projectionMode,
+      width: activePreset.width,
+      height: activePreset.height,
+      hfovDeg,
+      yawOffsetDeg,
+      exportFormat,
+      syntheticRadiusM: atlasConfig.syntheticRadiusM,
+      cameraHeightM: atlasConfig.cameraHeightM,
+    }),
+    [
+      activePreset.height,
+      activePreset.width,
+      atlasConfig.cameraHeightM,
+      atlasConfig.syntheticRadiusM,
+      exportFormat,
+      hfovDeg,
+      inputMode,
+      projectionMode,
+      sourceMeta?.name,
+      yawOffsetDeg,
+    ],
   );
 
   const groupedTiers = useMemo(() => {
@@ -509,6 +562,20 @@ export default function App() {
         zip.file(shot.filename, blob);
       }
 
+      if (includeApiFilesInZip) {
+        const manifest = buildAtlasManifest(includedShots, manifestOptions);
+        zip.file('cameras.json', JSON.stringify(manifest, null, 2));
+        zip.file(
+          'upload_to_atlas.mjs',
+          generateAtlasNodeScript({
+            baseUrl: atlasConfig.baseUrl,
+            taskPath: atlasConfig.taskPath,
+            includeExplicitPose: atlasConfig.includeExplicitPose,
+            canonicalizeToFirstFrame: atlasConfig.canonicalizeToFirstFrame,
+          }),
+        );
+      }
+
       setExportStatus('ZIPアーカイブを作成中...');
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       const baseName = (sourceMeta?.name ?? 'panorama')
@@ -530,17 +597,124 @@ export default function App() {
   }, [
     activePreset.height,
     activePreset.width,
+    atlasConfig.baseUrl,
+    atlasConfig.canonicalizeToFirstFrame,
+    atlasConfig.includeExplicitPose,
+    atlasConfig.taskPath,
+    cylindricalVfovDeg,
+    exportFormat,
+    hfovDeg,
+    includeApiFilesInZip,
+    includedShots,
+    inputMode,
+    isExporting,
+    manifestOptions,
+    outputAspect,
+    planId,
+    projectionMode,
+    sharpenAmount,
+    sourceMeta?.name,
+    supersample,
+    yawOffsetDeg,
+  ]);
+
+  const handleDownloadJson = useCallback(() => {
+    const manifest = buildAtlasManifest(includedShots, manifestOptions);
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+    triggerBlobDownload(blob, 'cameras.json');
+  }, [includedShots, manifestOptions]);
+
+  const handleDownloadScript = useCallback(() => {
+    const script = generateAtlasNodeScript({
+      baseUrl: atlasConfig.baseUrl,
+      taskPath: atlasConfig.taskPath,
+      includeExplicitPose: atlasConfig.includeExplicitPose,
+      canonicalizeToFirstFrame: atlasConfig.canonicalizeToFirstFrame,
+    });
+    const blob = new Blob([script], { type: 'text/javascript' });
+    triggerBlobDownload(blob, 'upload_to_atlas.mjs');
+  }, [
+    atlasConfig.baseUrl,
+    atlasConfig.canonicalizeToFirstFrame,
+    atlasConfig.includeExplicitPose,
+    atlasConfig.taskPath,
+  ]);
+
+  const handleSubmitAtlasDirect = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine || !engine.hasSource() || isSubmittingAtlas || isExporting || includedShots.length === 0) {
+      return;
+    }
+
+    setIsSubmittingAtlas(true);
+    setAtlasLogs([]);
+    setAtlasLastResponseJson(null);
+    setErrorMessage(null);
+
+    const pushLog = (entry: AtlasLogEntry) => {
+      setAtlasLogs((prev) => [...prev, entry]);
+    };
+
+    try {
+      pushLog({
+        time: new Date().toLocaleTimeString('ja-JP', { hour12: false }),
+        level: 'info',
+        message: `${includedShots.length}枚の画像をレンダリング中 (${activePreset.width}×${activePreset.height} ${exportFormat.toUpperCase()})...`,
+      });
+
+      const blobs: Blob[] = [];
+      for (let i = 0; i < includedShots.length; i++) {
+        const shot = includedShots[i];
+        await new Promise((r) => window.setTimeout(r, 4));
+        const blob = await engine.renderToBlob(
+          {
+            projectionMode,
+            yawDeg: shot.baseYaw + yawOffsetDeg,
+            pitchDeg: shot.pitchDeg,
+            hfovDeg,
+            cylindricalVfovDeg,
+            inputMode,
+            width: activePreset.width,
+            height: activePreset.height,
+            supersample: engine.backend === 'webgl' && supersample,
+            sharpen: sharpenAmount,
+          },
+          exportFormat,
+        );
+        blobs.push(blob);
+      }
+
+      const { response } = await submitToAtlasApi({
+        config: atlasConfig,
+        shots: includedShots,
+        blobs,
+        manifestOptions,
+        onLog: pushLog,
+      });
+
+      setAtlasLastResponseJson(JSON.stringify(response, null, 2));
+      showTransientNotice('Atlas APIへの送信が完了しました。レスポンスを確認してください。');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Atlas APIへの送信に失敗しました。';
+      setErrorMessage(msg);
+    } finally {
+      setIsSubmittingAtlas(false);
+    }
+  }, [
+    activePreset.height,
+    activePreset.width,
+    atlasConfig,
     cylindricalVfovDeg,
     exportFormat,
     hfovDeg,
     includedShots,
     inputMode,
     isExporting,
-    outputAspect,
-    planId,
+    isSubmittingAtlas,
+    manifestOptions,
     projectionMode,
     sharpenAmount,
-    sourceMeta?.name,
+    showTransientNotice,
     supersample,
     yawOffsetDeg,
   ]);
@@ -590,6 +764,9 @@ export default function App() {
           </a>
           <a href="#preview-stage" className="hover:text-[#F2F2F5] transition-colors whitespace-nowrap shrink-0">
             分解カット（{includedShots.length}/{shots.length}）
+          </a>
+          <a href="#atlas-api" className="hover:text-[#F2F2F5] transition-colors whitespace-nowrap shrink-0">
+            API連携
           </a>
           <a href="#optical-specs" className="hover:text-[#F2F2F5] transition-colors whitespace-nowrap shrink-0">
             分解設計
@@ -1134,6 +1311,22 @@ export default function App() {
               鏡の映り込みや白飛びした窓が写っているカットは、カード左上のチェックを外すとZIP出力から除外できます。
             </p>
           </section>
+
+          {/* STEP 3: Atlas API Integration & Explicit Camera Pose Export */}
+          <AtlasApiPanel
+            config={atlasConfig}
+            onConfigChange={setAtlasConfig}
+            shots={includedShots}
+            manifestOptions={manifestOptions}
+            isSubmitting={isSubmittingAtlas}
+            logs={atlasLogs}
+            lastResponseJson={atlasLastResponseJson}
+            includeApiFilesInZip={includeApiFilesInZip}
+            onToggleIncludeApiFilesInZip={setIncludeApiFilesInZip}
+            onSubmitDirect={handleSubmitAtlasDirect}
+            onDownloadJson={handleDownloadJson}
+            onDownloadScript={handleDownloadScript}
+          />
 
           {/* Concise design notes */}
           <section
